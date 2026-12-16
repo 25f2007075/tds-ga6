@@ -1,0 +1,105 @@
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import numpy as np
+from PIL import Image
+from playwright.async_api import async_playwright
+
+URL = os.environ.get("CHART_URL", "<CHART_URL>")
+
+GLYPHS = {
+    ("01110", "10001", "10011", "10101", "11001", "10001", "01110"): "0",
+    ("010", "110", "010", "010", "010", "010", "111"): "1",
+    ("01110", "10001", "00001", "00010", "00100", "01000", "11111"): "2",
+    ("11110", "00001", "00001", "01110", "00001", "00001", "11110"): "3",
+    ("00010", "00110", "01010", "10010", "11111", "00010", "00010"): "4",
+    ("11111", "10000", "10000", "11110", "00001", "00001", "11110"): "5",
+    ("01110", "10000", "10000", "11110", "10001", "10001", "01110"): "6",
+    ("11111", "00001", "00010", "00100", "01000", "01000", "01000"): "7",
+    ("01110", "10001", "10001", "01110", "10001", "10001", "01110"): "8",
+    ("01110", "10001", "10001", "01111", "00001", "00001", "01110"): "9",
+}
+
+
+def decode_bitmap_digits(data_uri: str) -> int:
+    b64 = data_uri.split(",", 1)[1]
+    im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("L")
+    arr = np.array(im)
+    mask = arr < 128
+    rows = np.where(mask.any(axis=1))[0]
+    col_has = mask.any(axis=0)
+
+    blocks = []
+    in_block = False
+    start = 0
+    for x, active in enumerate(col_has):
+        if active and not in_block:
+            start = x
+            in_block = True
+        elif not active and in_block:
+            blocks.append((start, x))
+            in_block = False
+    if in_block:
+        blocks.append((start, len(col_has)))
+
+    digits = []
+    for s, e in blocks:
+        sub = mask[rows[0] : rows[-1] + 1, s:e]
+        # Detect pixel scale factor (height is 7 bitmap rows)
+        scale_y = max(1, sub.shape[0] // 7)
+        scale_x = scale_y
+        small = sub[::scale_y, ::scale_x]
+        grid = tuple("".join("1" if v else "0" for v in row) for row in small)
+        if grid not in GLYPHS:
+            raise ValueError(f"Unknown digit glyph: {grid}")
+        digits.append(GLYPHS[grid])
+    return int("".join(digits))
+
+
+async def main():
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page()
+        resp = await page.goto(URL, wait_until="networkidle")
+        content_type = resp.headers.get("content-type", "")
+        if "application/json" in content_type:
+            payload = await resp.json()
+            if isinstance(payload, dict):
+                target_url = payload.get("url") or payload.get("chartUrl") or payload.get("launchUrl")
+                if target_url:
+                    await page.goto(target_url, wait_until="networkidle")
+                elif "html" in payload:
+                    await page.set_content(payload["html"], wait_until="networkidle")
+
+        await page.wait_for_selector("canvas")
+        await page.wait_for_selector("#dates button")
+        await page.screenshot(path="chart.png", full_page=True)
+
+        assignment_text = await page.locator("code").first.inner_text()
+        assignment_id = assignment_text.strip()
+
+        values = {}
+        buttons = page.locator("#dates button")
+        count = await buttons.count()
+        for i in range(count):
+            btn = buttons.nth(i)
+            label = (await btn.inner_text()).strip()
+            await btn.click()
+            img = page.locator("#tooltip img")
+            await img.wait_for(state="visible")
+            src = await img.get_attribute("src")
+            values[label] = decode_bitmap_digits(src)
+
+        await browser.close()
+
+    report = {"assignment": assignment_id, "values": values}
+    with open("report.json", "w") as f:
+        json.dump(report, f, indent=2)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
